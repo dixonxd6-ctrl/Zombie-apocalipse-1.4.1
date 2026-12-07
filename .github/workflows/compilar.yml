@@ -20,21 +20,25 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Instalar Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
-          cache: gradle
 
       - name: Buscar y extraer proyecto ZIP
         shell: bash
         run: |
           set -euo pipefail
-          ZIP=$(find . -maxdepth 2 -type f -iname "ZombieApocalypse_1.4.1_LISTO_PARA_GITHUB-1.zip" -print -quit)
+
+          ZIP=$(find . -maxdepth 2 -type f \
+            -iname "ZombieApocalypse_1.4.1_LISTO_PARA_GITHUB-1.zip" \
+            -print -quit)
+
           if [ -z "$ZIP" ]; then
             echo "ERROR: No se encontró el ZIP del proyecto."
             exit 1
           fi
+
           mkdir -p extracted
           unzip -q "$ZIP" -d extracted
           echo "ZIP extraído correctamente."
@@ -43,12 +47,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           FILE=$(find extracted -type f -name gradlew -print -quit)
+
           if [ -z "$FILE" ]; then
             echo "ERROR: El ZIP no contiene gradlew."
-            find extracted -maxdepth 4 -type f | head -100
+            find extracted -maxdepth 5 -type f | head -100
             exit 1
           fi
+
           PROJECT_DIR=$(dirname "$FILE")
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Proyecto encontrado en: $PROJECT_DIR"
@@ -57,13 +64,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           python3 <<'PY'
           from pathlib import Path
 
           root = Path("extracted")
           files = list(root.rglob("*.java"))
 
-          mission_files = [p for p in files if p.name == "MissionNetwork.java"]
+          mission_files = [
+              p for p in files if p.name == "MissionNetwork.java"
+          ]
+
           if not mission_files:
               raise SystemExit("ERROR: No se encontró MissionNetwork.java")
 
@@ -74,19 +85,28 @@ jobs:
                   "import net.minecraftforge.network.simple.SimpleChannel;"
               )
               p.write_text(s, encoding="utf-8")
-              print("Import de SimpleChannel revisado:", p)
+              print("Import SimpleChannel revisado:", p)
 
-          spawners = [p for p in files if p.name == "MtsVehicleSpawner.java"]
+          spawners = [
+              p for p in files if p.name == "MtsVehicleSpawner.java"
+          ]
+
           if not spawners:
               raise SystemExit("ERROR: No se encontró MtsVehicleSpawner.java")
 
           for p in spawners:
               s = p.read_text(encoding="utf-8")
+
+              if "ProcessedVehicleChunksData" in s:
+                  print("El guardado de chunks ya está aplicado:", p)
+                  continue
+
               old = '''        if (chunk.getPersistentData().getBoolean(SPAWNED_TAG)) return;
 
                   // Se marca el chunk incluso si no cae un vehículo: así no se repite el sorteo al recargar.
                   chunk.getPersistentData().putBoolean(SPAWNED_TAG, true);
                   trySpawnForChunk(level, chunk);'''
+
               new = '''        ProcessedVehicleChunksData processed = ProcessedVehicleChunksData.get(level);
                   long chunkKey = chunk.getPos().toLong();
                   if (processed.contains(chunkKey)) return;
@@ -96,17 +116,27 @@ jobs:
                   trySpawnForChunk(level, chunk);'''
 
               if old not in s:
-                  raise SystemExit("ERROR: No coincide el bloque esperado en MtsVehicleSpawner.java")
+                  raise SystemExit(
+                      "ERROR: No coincide el bloque esperado en MtsVehicleSpawner.java"
+                  )
 
               s = s.replace(old, new, 1)
-              s = s.replace(
-                  "import net.minecraft.server.level.ServerLevel;",
-                  "import net.minecraft.server.level.ServerLevel;\nimport net.minecraft.nbt.CompoundTag;\nimport net.minecraft.world.level.saveddata.SavedData;"
-              )
-              s = s.replace(
-                  "import java.lang.reflect.Method;",
-                  "import java.lang.reflect.Method;\nimport java.util.HashSet;\nimport java.util.Set;"
-              )
+
+              if "import net.minecraft.nbt.CompoundTag;" not in s:
+                  s = s.replace(
+                      "import net.minecraft.server.level.ServerLevel;",
+                      "import net.minecraft.server.level.ServerLevel;\n"
+                      "import net.minecraft.nbt.CompoundTag;\n"
+                      "import net.minecraft.world.level.saveddata.SavedData;"
+                  )
+
+              if "import java.util.HashSet;" not in s:
+                  s = s.replace(
+                      "import java.lang.reflect.Method;",
+                      "import java.lang.reflect.Method;\n"
+                      "import java.util.HashSet;\n"
+                      "import java.util.Set;"
+                  )
 
               nested = '''
               private static final class ProcessedVehicleChunksData extends SavedData {
@@ -153,10 +183,19 @@ jobs:
               pos = s.rfind("}")
               if pos < 0:
                   raise SystemExit("ERROR: No se encontró el cierre de la clase.")
+
               s = s[:pos] + nested + "\n" + s[pos:]
               p.write_text(s, encoding="utf-8")
               print("Guardado persistente de chunks añadido:", p)
           PY
+
+      - name: Verificar archivos del proyecto
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "$PROJECT_DIR/build.gradle" -o -f "$PROJECT_DIR/build.gradle.kts"
+          test -f "$PROJECT_DIR/gradlew"
+          echo "Archivos Gradle encontrados correctamente."
 
       - name: Compilar mod
         shell: bash
