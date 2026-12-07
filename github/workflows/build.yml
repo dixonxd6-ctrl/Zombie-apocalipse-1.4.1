@@ -1,0 +1,64 @@
+
+name: Compilar Zombie Apocalypse 1.4.1
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Extraer proyecto ZIP
+        run: |
+          mkdir -p extracted
+          ZIP=$(find . -maxdepth 2 -type f -iname "*.zip" | head -n 1)
+          if [ -z "$ZIP" ]; then
+            echo "ERROR: No se encontró el ZIP del proyecto"
+            exit 1
+          fi
+          echo "Extrayendo: $ZIP"
+          unzip -q "$ZIP" -d extracted
+
+      - name: Encontrar proyecto Gradle
+        run: |
+          GRADLE_FILE=$(find extracted -name build.gradle -o -name build.gradle.kts | head -n 1)
+          if [ -z "$GRADLE_FILE" ]; then
+            echo "ERROR: No se encontró build.gradle"
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$GRADLE_FILE")
+          echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
+          echo "Proyecto encontrado en: $PROJECT_DIR"
+
+      - name: Compilar mod
+        run: |
+          cd "$PROJECT_DIR"
+          chmod +x gradlew
+          ./gradlew build --no-daemon --no-configuration-cache
+
+      - name: Guardar mod compilado
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZombieApocalypse-1.4.1
+          path: |
+            ${{ env.PROJECT_DIR }}/build/libs/*.jar
+          if-no-files-found: error
+
+        
