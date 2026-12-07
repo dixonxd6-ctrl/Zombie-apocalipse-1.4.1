@@ -4,8 +4,9 @@ name: Compilar Zombie Apocalypse 1.4.1
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
+    paths:
+      - "*.zip"
+      - ".github/workflows/compilar.yml"
 
 permissions:
   contents: read
@@ -22,45 +23,153 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
+          cache: gradle
 
-      - name: Extraer ZIP del proyecto
+      - name: Buscar y extraer proyecto ZIP
         shell: bash
         run: |
-          mkdir -p extracted
-          ZIP=$(find . -maxdepth 2 -type f -iname '*.zip' | head -n 1)
-
+          set -euo pipefail
+          ZIP=$(find . -maxdepth 2 -type f -iname "ZombieApocalypse_1.4.1_LISTO_PARA_GITHUB-1.zip" -print -quit)
           if [ -z "$ZIP" ]; then
-            echo "ERROR: No se encontró el ZIP"
+            echo "ERROR: No se encontró el ZIP del proyecto."
             exit 1
           fi
-
-          echo "Extrayendo: $ZIP"
+          mkdir -p extracted
           unzip -q "$ZIP" -d extracted
+          echo "ZIP extraído correctamente."
 
       - name: Encontrar Gradle
         shell: bash
         run: |
-          FILE=$(find extracted -type f -name gradlew | head -n 1)
-
+          set -euo pipefail
+          FILE=$(find extracted -type f -name gradlew -print -quit)
           if [ -z "$FILE" ]; then
-            echo "ERROR: No se encontró gradlew"
+            echo "ERROR: El ZIP no contiene gradlew."
+            find extracted -maxdepth 4 -type f | head -100
             exit 1
           fi
+          PROJECT_DIR=$(dirname "$FILE")
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Proyecto encontrado en: $PROJECT_DIR"
 
-          echo "PROJECT_DIR=$(dirname "$FILE")" >> "$GITHUB_ENV"
+      - name: Corregir errores de compatibilidad
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          from pathlib import Path
+
+          root = Path("extracted")
+          files = list(root.rglob("*.java"))
+
+          mission_files = [p for p in files if p.name == "MissionNetwork.java"]
+          if not mission_files:
+              raise SystemExit("ERROR: No se encontró MissionNetwork.java")
+
+          for p in mission_files:
+              s = p.read_text(encoding="utf-8")
+              s = s.replace(
+                  "import net.minecraftforge.network.SimpleChannel;",
+                  "import net.minecraftforge.network.simple.SimpleChannel;"
+              )
+              p.write_text(s, encoding="utf-8")
+              print("Import de SimpleChannel revisado:", p)
+
+          spawners = [p for p in files if p.name == "MtsVehicleSpawner.java"]
+          if not spawners:
+              raise SystemExit("ERROR: No se encontró MtsVehicleSpawner.java")
+
+          for p in spawners:
+              s = p.read_text(encoding="utf-8")
+              old = '''        if (chunk.getPersistentData().getBoolean(SPAWNED_TAG)) return;
+
+                  // Se marca el chunk incluso si no cae un vehículo: así no se repite el sorteo al recargar.
+                  chunk.getPersistentData().putBoolean(SPAWNED_TAG, true);
+                  trySpawnForChunk(level, chunk);'''
+              new = '''        ProcessedVehicleChunksData processed = ProcessedVehicleChunksData.get(level);
+                  long chunkKey = chunk.getPos().toLong();
+                  if (processed.contains(chunkKey)) return;
+
+                  // Se guarda el intento para evitar repetir vehículos al recargar.
+                  processed.mark(chunkKey);
+                  trySpawnForChunk(level, chunk);'''
+
+              if old not in s:
+                  raise SystemExit("ERROR: No coincide el bloque esperado en MtsVehicleSpawner.java")
+
+              s = s.replace(old, new, 1)
+              s = s.replace(
+                  "import net.minecraft.server.level.ServerLevel;",
+                  "import net.minecraft.server.level.ServerLevel;\nimport net.minecraft.nbt.CompoundTag;\nimport net.minecraft.world.level.saveddata.SavedData;"
+              )
+              s = s.replace(
+                  "import java.lang.reflect.Method;",
+                  "import java.lang.reflect.Method;\nimport java.util.HashSet;\nimport java.util.Set;"
+              )
+
+              nested = '''
+              private static final class ProcessedVehicleChunksData extends SavedData {
+                  private final Set<Long> processed = new HashSet<>();
+
+                  static ProcessedVehicleChunksData get(ServerLevel level) {
+                      return level.getDataStorage().computeIfAbsent(
+                          ProcessedVehicleChunksData::load,
+                          ProcessedVehicleChunksData::new,
+                          "zombieapocalypse_mts_chunks"
+                      );
+                  }
+
+                  static ProcessedVehicleChunksData load(CompoundTag tag) {
+                      ProcessedVehicleChunksData data = new ProcessedVehicleChunksData();
+                      for (long key : tag.getLongArray("processed_chunks")) {
+                          data.processed.add(key);
+                      }
+                      return data;
+                  }
+
+                  boolean contains(long key) {
+                      return processed.contains(key);
+                  }
+
+                  void mark(long key) {
+                      processed.add(key);
+                      setDirty();
+                  }
+
+                  @Override
+                  public CompoundTag save(CompoundTag tag) {
+                      long[] keys = new long[processed.size()];
+                      int i = 0;
+                      for (Long key : processed) {
+                          keys[i++] = key;
+                      }
+                      tag.putLongArray("processed_chunks", keys);
+                      return tag;
+                  }
+              }
+              '''
+
+              pos = s.rfind("}")
+              if pos < 0:
+                  raise SystemExit("ERROR: No se encontró el cierre de la clase.")
+              s = s[:pos] + nested + "\n" + s[pos:]
+              p.write_text(s, encoding="utf-8")
+              print("Guardado persistente de chunks añadido:", p)
+          PY
 
       - name: Compilar mod
         shell: bash
         run: |
+          set -euo pipefail
           cd "$PROJECT_DIR"
           chmod +x gradlew
           ./gradlew build --no-daemon --no-configuration-cache
 
-      - name: Guardar JAR
+      - name: Guardar archivo JAR
         uses: actions/upload-artifact@v4
         with:
-          name: ZombieApocalypse-1.4.1
-          path: ${{ env.PROJECT_DIR }}/build/libs/*.jar
+          name: zombieapocalypse-1.4.1-jar
+          path: extracted/**/build/libs/*.jar
           if-no-files-found: error
           
